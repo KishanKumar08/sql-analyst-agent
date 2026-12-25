@@ -2,8 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from eval.ground_truth import compute
 from eval.graders import grade
+from eval.ground_truth import compute
 
 DB = Path(__file__).resolve().parent.parent / "data" / "Chinook_Sqlite.sqlite"
 pytestmark = pytest.mark.skipif(not DB.exists(), reason="run scripts/fetch_db.py first")
@@ -36,7 +36,8 @@ CASES = [
     ("Q6", "2010 was the best year with $481.45, about 7.12% above 2009 ($449.46).", True),
     ("Q6", "2010 had the highest revenue at $481.45.", False),
     ("Q6", "2012 had the highest revenue.", False),
-    ("Q7", "MPEG audio 4.43, Protected AAC 4.70, Protected MPEG-4 video 39.05, Purchased AAC 4.35, AAC 4.61 min.", True),
+    ("Q7", "MPEG audio 4.43, Protected AAC 4.70, Protected MPEG-4 video 39.05, "
+           "Purchased AAC 4.35, AAC 4.61 min.", True),
     ("Q7", "MPEG audio 4.43, Protected AAC 4.70, video 39.05, Purchased AAC 4.35 min.", False),
     ("Q8", "41 tracks are tied, each appearing in 5 playlists, e.g. 'Koyaanisqatsi' and 'Ave Maria'.", True),
     ("Q8", "Several tracks tie at 5 playlists each, including Intoitus: Adorate Deum.", True),

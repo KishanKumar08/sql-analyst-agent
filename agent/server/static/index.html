@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>SQL Analyst</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+  <aside class="side" id="side" aria-label="Data">
+    <div class="brand"><img src="icon.svg" alt="" width="24" height="24"><span>SQL Analyst</span></div>
+    <label class="field-label" for="db">Database</label>
+    <select id="db"></select>
+    <button class="quiet" id="upload-btn" type="button" hidden>Upload a CSV or SQLite file</button>
+    <input type="file" id="upload" accept=".csv,.tsv,.txt,.sqlite,.sqlite3,.db" hidden>
+    <p class="notice" id="upload-msg" role="status" hidden></p>
+    <h2>Tables</h2>
+    <div id="schema" class="schema"></div>
+    <h2>Recorded runs</h2>
+    <div id="examples" class="examples"></div>
+  </aside>
+
+  <main class="main">
+    <header class="top">
+      <button class="quiet only-narrow" id="menu" type="button" aria-expanded="false" aria-controls="side">Data</button>
+      <span class="where" id="where"></span>
+      <button class="quiet" id="new" type="button">New chat</button>
+      <button class="quiet" id="settings-btn" type="button">Model</button>
+    </header>
+    <div class="scroll" id="scroll">
+      <section class="welcome" id="welcome">
+        <h1>Ask your data a question.</h1>
+        <p>You get the answer, the SQL behind it, and a check that every number came from a query.</p>
+        <p class="notice" id="no-key" hidden>No model is connected yet. <button class="link" id="no-key-btn" type="button">Add an API key</button>, or open a recorded run to see how it works.</p>
+        <div class="questions" id="questions"></div>
+      </section>
+      <div class="thread" id="thread" aria-live="polite"></div>
+    </div>
+    <form class="ask" id="ask">
+      <textarea id="q" rows="1" maxlength="2000" placeholder="Ask about this data" aria-label="Your question"></textarea>
+      <button class="primary" id="send" type="submit">Ask</button>
+    </form>
+  </main>
+
+  <aside class="evidence" id="evidence" aria-label="Evidence">
+    <div class="ev-head">
+      <div class="tabs" role="tablist">
+        <button role="tab" id="tab-sql" aria-controls="ev-body" aria-selected="true" type="button">SQL</button>
+        <button role="tab" id="tab-steps" aria-controls="ev-body" aria-selected="false" type="button">Steps</button>
+      </div>
+      <button class="quiet only-narrow" id="ev-close" type="button">Close</button>
+    </div>
+    <div id="ev-body" class="ev-body" role="tabpanel"></div>
+  </aside>
+</div>
+
+<dialog id="settings">
+  <form method="dialog" id="settings-form">
+    <h2>Model</h2>
+    <p id="server-model"></p>
+    <label class="field-label" for="provider">Use</label>
+    <select id="provider"></select>
+    <div id="own" hidden>
+      <label class="field-label" for="key">API key</label>
+      <input id="key" type="password" autocomplete="off" spellcheck="false">
+      <label class="field-label" for="model">Model</label>
+      <input id="model" type="text" autocomplete="off" spellcheck="false">
+      <p class="small">The key stays in this browser tab. It goes to this server with each question, on to the provider, and is never saved. Usage is billed to you.</p>
+    </div>
+    <div class="row-end"><button class="quiet" value="cancel" formnovalidate>Cancel</button><button class="primary" id="save" value="save">Save</button></div>
+  </form>
+</dialog>
+<div id="tip" class="tip" role="tooltip" hidden></div>
+<script src="chart.js" type="module"></script>
+<script src="app.js" type="module"></script>
+</body>
+</html>

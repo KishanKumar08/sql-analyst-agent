@@ -1,7 +1,9 @@
 import json
 import re
 
-from .db import QueryError, SafeDB
+from . import grounding
+from .db import Database, QueryError
+from .privacy import ASKS_FOR_CONTACT, find_contacts, mask_contacts
 
 CONFIDENCE = ["high", "medium", "low"]
 _TYPES = {"string": str, "boolean": bool, "array": list, "object": dict}
@@ -21,7 +23,7 @@ SCHEMAS = {
     },
     "run_sql": {
         "description": (
-            "Run ONE read-only SQLite SELECT statement and get the rows back. "
+            "Run ONE read-only SELECT statement and get the rows back. "
             "Results are capped, so aggregate in SQL rather than pulling raw rows."
         ),
         "parameters": {
@@ -78,7 +80,7 @@ def openai_tools() -> list[dict]:
         {
             "type": "function",
             "function": {
-                "name": n, 
+                "name": n,
                 "description": s["description"],
                 "parameters": _strict(s["parameters"]), "strict": True
             }
@@ -119,19 +121,42 @@ def validate(name: str, args) -> str | None:
     return None
 
 
-EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
-PHONE = re.compile(r"\+\d[\d\s().-]{7,}\d")
-ASKS_FOR_CONTACT = re.compile(r"\b(e-?mail|phone|contact|address|fax)", re.I)
+_SQL_TOKENS = re.compile(r"""('(?:[^']|'')*'|"(?:[^"]|"")*")|(?:--[^\n]*|/\*.*?\*/|\s)+""", re.S)
+
 
 def normalize_sql(sql: str) -> str:
-    return re.sub(r"\s+", " ", sql).strip().rstrip(";").strip().lower()
+    """
+    Same query, written differently -> same key. Whitespace, comments, case
+    and a trailing ';' don't matter; anything inside quotes does, because
+    'India' and 'INDIA' are different questions.
+    """
+    out, pos = [], 0
+    for m in _SQL_TOKENS.finditer(sql):
+        out.append(sql[pos:m.start()].lower())
+        out.append(m[1] or " ")
+        pos = m.end()
+    out.append(sql[pos:].lower())
+    return "".join(out).strip().rstrip(";").strip()
+
 
 # ---- dispatch ---------------------------------------------------------------
 class ToolBox:
-    def __init__(self, db: SafeDB, question: str = ""):
+    """
+    Runs tool calls for one question. `evidence` holds every query that has
+    succeeded, with its rows; answers are checked against it. In a
+    conversation it is carried over, so a follow-up can cite earlier queries.
+    """
+
+    def __init__(self, db: Database, question: str = "", evidence: dict | None = None,
+                 mask: bool = True, check_numbers: bool = True):
         self.db = db
         self.question = question
-        self.successful_sql: dict[str, dict] = {}
+        self.successful_sql: dict[str, dict] = dict(evidence or {})
+        self.mask = mask
+        self.check_numbers = check_numbers
+        self.known_numbers: set[int] = set()   # table row counts the model was shown
+        self.grounding: dict | None = None     # filled in when an answer is submitted
+        self._number_warning_given = False
 
     def call(self, name: str, raw_args: str) -> dict:
         if name not in SCHEMAS:
@@ -153,16 +178,23 @@ class ToolBox:
             return {"ok": False, "error_type": "internal_error", "message": f"{type(e).__name__}: {e}"}
 
     def _list_tables(self) -> dict:
-        return {"ok": True, "tables": self.db.list_tables()}
+        tables = self.db.list_tables()
+        self.known_numbers |= {t["rows"] for t in tables}
+        return {"ok": True, "tables": tables}
 
     def _describe_table(self, table_name: str) -> dict:
-        return {"ok": True, **self.db.describe_table(table_name)}
+        info = self.db.describe_table(table_name)
+        self.known_numbers.add(info["row_count"])
+        if self.mask:
+            info["sample_rows"] = [tuple(mask_contacts(v) for v in r) for r in info["sample_rows"]]
+        return {"ok": True, **info}
 
     def _run_sql(self, sql: str) -> dict:
         res = self.db.run(sql)
         self.successful_sql[normalize_sql(sql)] = {
-            "sql": sql.strip(), "columns": res["columns"], "rows": res["rows"][:5],
+            "sql": sql.strip(), "columns": res["columns"], "rows": res["rows"],
             "row_count": res["row_count"], "truncated": res["truncated"],
+            "elapsed_ms": res["elapsed_ms"],
         }
         return res
 
@@ -177,13 +209,30 @@ class ToolBox:
             return {"ok": False, "error_type": "invalid_arguments",
                     "message": "An answerable result must cite the queries it is based on in sql_used."}
         if not ASKS_FOR_CONTACT.search(self.question):
-            found = EMAIL.findall(answer["answer"]) + PHONE.findall(answer["answer"])
+            found = find_contacts(answer["answer"])
             if found:
                 return {
-                    "ok": False, 
+                    "ok": False,
                     "error_type": "personal_data",
                     "message": f"The answer includes contact details the question did not ask for: {found}.",
                     "hint": "Remove them; identify people by name (and ID if useful)."
                 }
-        
+
+        unmatched = self.ground(answer["answer"])
+        # Rejected once, so the model can fix the number or run the query that
+        # proves it. The second time it goes through, but flagged (see
+        # Agent._shape): the check can be wrong, and must not trap a run.
+        if unmatched and answer["answerable"] and not self._number_warning_given:
+            self._number_warning_given = True
+            return {"ok": False, "error_type": "untraced_number",
+                    "message": f"These numbers in the answer do not match any query result: {', '.join(unmatched)}.",
+                    "hint": "Correct them, or run a query that returns them directly, then submit again."}
         return {"ok": True, "accepted": True}
+
+    def ground(self, text: str) -> list[str]:
+        """Check the numbers in `text`; returns the ones with no source."""
+        if not self.check_numbers:
+            return []
+        self.grounding = grounding.check(text, list(self.successful_sql.values()),
+                                         self.question, tuple(self.known_numbers))
+        return self.grounding["unmatched"]

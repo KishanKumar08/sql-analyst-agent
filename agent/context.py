@@ -22,7 +22,7 @@ What it drops: sample rows from describe_table and the long tail of rows.
 """
 import json
 
-from .llm import to_json
+from .llm import RAW_BLOCKS, to_json
 
 COMPACTED_MARK = "[compacted]"
 
@@ -54,7 +54,7 @@ def render_tool_result(name: str, result: dict, cfg) -> str:
 
 def estimate_tokens(messages: list[dict]) -> int:
     """Rough count (~4 chars/token). Only used to decide when to compact."""
-    return sum(len(to_json(m)) for m in messages) // 4
+    return sum(len(to_json({k: v for k, v in m.items() if k != RAW_BLOCKS})) for m in messages) // 4
 
 
 def _summarize(name: str, content: str) -> str:
@@ -89,4 +89,9 @@ def compact(messages: list[dict], cfg) -> int:
             continue
         m["content"] = _summarize(names.get(m["tool_call_id"], "tool"), m["content"])
         n += 1
+    if n:
+        # Signed thinking blocks are only valid for the exact history that
+        # produced them, and that history just changed.
+        for m in messages:
+            m.pop(RAW_BLOCKS, None)
     return n

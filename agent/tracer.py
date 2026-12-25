@@ -20,13 +20,14 @@ from pathlib import Path
 
 
 class Tracer:
-    def __init__(self, trace_dir: str | Path, run_id: str | None = None):
+    def __init__(self, trace_dir: str | Path, run_id: str | None = None, listener=None):
         self.run_id = run_id or datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
         self.path = Path(trace_dir) / f"run-{self.run_id}.jsonl"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._f = open(self.path, "a", encoding="utf-8")
         self._seq = 0
         self._t0 = time.monotonic()
+        self._listener = listener   # called with every event; the web server streams from it
 
     def event(self, type_: str, **data):
         self._seq += 1
@@ -40,6 +41,8 @@ class Tracer:
         }
         self._f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
         self._f.flush()
+        if self._listener:
+            self._listener(rec)
 
     def close(self):
         if not self._f.closed:

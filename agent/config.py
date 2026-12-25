@@ -1,20 +1,42 @@
+"""Every setting in one place. Any field can be set with AGENT_<NAME>."""
 import os
 from dataclasses import dataclass, fields
+
+from .llm.pricing import Price, lookup_price
+
+DEFAULT_MODELS = {
+    "azure": "gpt-5-mini",
+    "openai": "gpt-5-mini",
+    "anthropic": "claude-opus-5-6",
+    "compatible": "",            # Ollama, vLLM, OpenRouter...: you must name the model
+}
+_KEY_VARS = {
+    "azure": "AZURE_OPENAI_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "compatible": "AGENT_BASE_URL",
+}
+
+
+def detect_provider() -> str:
+    """The first provider whose credentials are set; azure if none are."""
+    return next((p for p, var in _KEY_VARS.items() if os.getenv(var)), "azure")
 
 
 @dataclass
 class Config:
     # --- model -----------------------------------------------------------
-    deployment: str = "gpt-5-mini"
+    provider: str = "azure"                # azure | openai | anthropic | compatible
+    model: str = "gpt-5-mini"              # for azure: the deployment name
     reasoning_effort: str = "medium"       # minimal | low | medium | high
     max_completion_tokens: int = 4000      # per call; includes reasoning tokens
     request_timeout_s: float = 60.0
     max_retries: int = 4                   # on 429 / 5xx / network errors
 
-    # USD per 1M tokens. Defaults are gpt-5-mini list prices (checked Oct 2026).
-    price_input: float = 0.25
-    price_cached_input: float = 0.025
-    price_output: float = 2.00
+    # USD per 1M tokens. None = look the model up in agent/llm/pricing.py.
+    price_input: float = None
+    price_cached_input: float = None
+    price_output: float = None
 
     # --- run budgets ------------------------------------------------------
     max_turns: int = 15                    # one turn = one model call
@@ -38,32 +60,58 @@ class Config:
     schema_in_prompt: bool = True
     max_schema_chars: int = 12_000
     schema_sample_rows: int = 2            # example rows per table in the preloaded schema
+    mask_contacts: bool = True             # hide emails/phones in sample rows sent to the model
+
+    # --- answer checks ------------------------------------------------------
+    check_numbers: bool = True             # trace every number in the answer to a query result
 
     # --- output ------------------------------------------------------------
     trace_dir: str = "traces"
 
     @classmethod
     def from_env(cls, **overrides) -> "Config":
+        overrides = {k: v for k, v in overrides.items() if v is not None}
         cfg = cls()
-        if os.getenv("AZURE_OPENAI_DEPLOYMENT"):
-            cfg.deployment = os.environ["AZURE_OPENAI_DEPLOYMENT"]
+        cfg.provider = overrides.get("provider") or os.getenv("AGENT_PROVIDER") or detect_provider()
+        if cfg.provider not in DEFAULT_MODELS:
+            raise ValueError(f"unknown provider '{cfg.provider}'; use one of {', '.join(DEFAULT_MODELS)}")
+        cfg.model = DEFAULT_MODELS[cfg.provider]
+        if cfg.provider == "azure" and os.getenv("AZURE_OPENAI_DEPLOYMENT"):
+            cfg.model = os.environ["AZURE_OPENAI_DEPLOYMENT"]
+        # AGENT_MODEL belongs to the provider the environment selects. If the
+        # caller picked another provider, that model name would be wrong there.
+        env_provider = os.getenv("AGENT_PROVIDER") or detect_provider()
         for f in fields(cls):
             raw = os.getenv(f"AGENT_{f.name.upper()}")
-            if raw is not None:
-                if f.type is bool:
-                    value = raw.strip().lower() in ("1", "true", "yes", "on")
-                elif f.type in (int, float):
-                    value = f.type(raw)
-                else:
-                    value = raw
-                setattr(cfg, f.name, value)
+            if not raw or f.name == "provider" or (f.name == "model" and cfg.provider != env_provider):
+                continue
+            if f.type is bool:
+                value = raw.strip().lower() in ("1", "true", "yes", "on")
+            elif f.type in (int, float):
+                value = f.type(raw)
+            else:
+                value = raw
+            setattr(cfg, f.name, value)
         for k, v in overrides.items():
-            if v is not None:
-                setattr(cfg, k, v)
+            setattr(cfg, k, v)
         return cfg
 
-    def cost(self, input_tokens: int, cached_tokens: int, output_tokens: int) -> float:
-        fresh = max(input_tokens - cached_tokens, 0)
-        return (fresh * self.price_input
-                + cached_tokens * self.price_cached_input
-                + output_tokens * self.price_output) / 1_000_000
+    @property
+    def price(self) -> Price | None:
+        """None when we don't know what this model costs."""
+        if self.price_input is not None and self.price_output is not None:
+            cached = self.price_cached_input
+            return Price(self.price_input, self.price_input if cached is None else cached, self.price_output)
+        return lookup_price(self.provider, self.model)
+
+    def cost(self, input_tokens: int, cached_tokens: int, output_tokens: int,
+             cache_write_tokens: int = 0) -> float:
+        """USD, or 0.0 for a model with no known price (see `price`)."""
+        p = self.price
+        if p is None:
+            return 0.0
+        fresh = max(input_tokens - cached_tokens - cache_write_tokens, 0)
+        return (fresh * p.input
+                + cached_tokens * p.cached_input
+                + cache_write_tokens * p.input * p.cache_write_multiplier
+                + output_tokens * p.output) / 1_000_000

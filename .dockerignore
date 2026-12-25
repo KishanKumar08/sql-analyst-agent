@@ -1,0 +1,9 @@
+*
+!agent
+!scripts
+!traces/samples
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+**/__pycache__

@@ -1,19 +1,30 @@
 [project]
 name = "sql-analyst-agent"
-version = "0.1.0"
-description = "A SQL analyst agent with a hand-written harness"
+version = "0.2.0"
+description = "Ask a database questions in plain English and check the evidence behind every answer"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
+    "anthropic>=1.0",
+    "fastapi>=0.115",
     "openai>=1.60",
+    "psycopg[binary]>=3.2",
     "python-dotenv>=1.0",
     "rich>=13.0",
+    "uvicorn>=0.32",
 ]
 
 [project.scripts]
 agent = "agent.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8.0"]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=8.0",
+    "ruff>=0.17.8",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -21,3 +32,13 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["agent"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "W"]
+ignore = ["B905"]   # zip() without strict=
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -224,8 +224,8 @@ def test_unrequested_email_in_answer_is_rejected():
 
 
 def test_email_allowed_when_question_asks_for_it():
-    from agent.tools import ToolBox
     from agent.db import SafeDB
+    from agent.tools import ToolBox
     tb = ToolBox(SafeDB(DB), question="What is the email of our best customer?")
     tb.call("run_sql", json.dumps({"sql": COUNT_SQL}))
     args = {"answer": "hholy@gmail.com", "sql_used": [COUNT_SQL], "assumptions": [],

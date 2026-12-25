@@ -14,16 +14,19 @@ question ──► model call ──► tool calls ──► tool results ──
 Whatever happens, `run()` returns a valid answer dict.
 """
 import json
+import re
 import time
 from dataclasses import asdict, dataclass, field
 
 from . import context, prompts
 from .config import Config
-from .db import Limits, SafeDB
+from .db import Database, Limits, open_database, redact_url
 from .llm import LLMError, LLMResponse, to_json
+from .privacy import mask_contacts
 from .tools import SCHEMAS, ToolBox, normalize_sql, openai_tools, validate
 
-_SCHEMA_CACHE: dict[tuple, str] = {}
+_SCHEMA_CACHE: dict[tuple, tuple] = {}
+_SCHEMA_CACHE_SIZE = 32
 
 LIMIT_TEXT = {
     "max_turns": "maximum number of turns",
@@ -35,6 +38,7 @@ LIMIT_TEXT = {
 
 @dataclass
 class Stats:
+    price_known: bool = True   # False: cost_usd is meaningless and shown as unknown
     turns: int = 0
     input_tokens: int = 0
     cached_tokens: int = 0
@@ -57,18 +61,27 @@ class RunResult:
     stats: Stats
     trace_path: str | None
     messages: list = field(default_factory=list)
+    evidence: dict = field(default_factory=dict)   # normalized SQL -> the query and its rows
+
+
+class Cancelled(Exception):
+    """The caller no longer wants the answer."""
 
 
 class Agent:
-    def __init__(self, cfg: Config, llm, tracer, progress=None):
+    def __init__(self, cfg: Config, llm, tracer, progress=None, cancelled=None):
         self.cfg = cfg
         self.llm = llm
         self.tracer = tracer
         self.progress = progress or (lambda *_: None)
+        self.cancelled = cancelled or (lambda: False)
 
-    def run(self, question: str, db_path: str, history: list | None = None) -> RunResult:
+    def run(self, question: str, db_path: str, history: list | None = None,
+            evidence: dict | None = None) -> RunResult:
+        """`history` and `evidence` come from the previous RunResult when this
+        question is a follow-up."""
         cfg = self.cfg
-        self.stats = Stats()
+        self.stats = Stats(price_known=cfg.price is not None)
         self.t0 = time.monotonic()
         self.deadline = self.t0 + cfg.max_wall_s
         self.tools = None
@@ -80,19 +93,19 @@ class Agent:
         stop_reason = None
         detail = ""
 
-        self.tracer.event("run_start", question=question, db=str(db_path),
-                          config=asdict(cfg), model=cfg.deployment)
+        self.tracer.event("run_start", question=question, db=redact_url(db_path),
+                          config=asdict(cfg), model=cfg.model)
         try:
-            db = SafeDB(db_path, Limits(cfg.query_timeout_s, cfg.max_rows, cfg.max_cell_chars))
+            db = open_database(db_path, Limits(cfg.query_timeout_s, cfg.max_rows, cfg.max_cell_chars))
         except (FileNotFoundError, ValueError) as e:
             output = self._fallback("db_error", str(e))
             return self._finish(output, "db_error", str(e))
 
-        self.tools = ToolBox(db, question)
+        self.tools = ToolBox(db, question, evidence, cfg.mask_contacts, cfg.check_numbers)
         # `history` lets a follow-up question reuse an earlier conversation.
         if not history:
             schema = self._load_schema(db) if cfg.schema_in_prompt else None
-            history = [{"role": "system", "content": prompts.system_prompt(cfg, schema)}]
+            history = [{"role": "system", "content": prompts.system_prompt(cfg, schema, db.dialect)}]
         self.messages = history
         self.messages.append({"role": "user", "content": question})
         try:
@@ -104,6 +117,8 @@ class Agent:
                 output = self._finalize(stop_reason)
         except LLMError as e:
             stop_reason, detail = "llm_error", str(e)
+        except Cancelled:
+            stop_reason, detail = "cancelled", "cancelled by the user"
         except KeyboardInterrupt:
             stop_reason, detail = "interrupted", "interrupted by user"
         except Exception as e:
@@ -115,21 +130,25 @@ class Agent:
             output = self._fallback(stop_reason, detail)
         return self._finish(output, stop_reason, detail)
 
-    def _load_schema(self, db: SafeDB) -> str | None:
+    def _load_schema(self, db: Database) -> str | None:
         """
         Schema summary for the system prompt, or None to fall back to the
-        discovery tools. Cached per database file (keyed by path, size and
-        mtime), so eval runs and chat follow-ups read it once.
+        discovery tools. Cached per database (see Database.fingerprint), so
+        eval runs and chat follow-ups read it once.
         """
-        st = db.path.stat()
-        key = (str(db.path.resolve()), st.st_size, st.st_mtime_ns, self.cfg.schema_sample_rows)
+        key = (*db.fingerprint(), self.cfg.schema_sample_rows, self.cfg.mask_contacts)
         if key not in _SCHEMA_CACHE:
             try:
-                _SCHEMA_CACHE[key] = db.schema_summary(self.cfg.schema_sample_rows)
+                clean = mask_contacts if self.cfg.mask_contacts else (lambda v: v)
+                summary = db.schema_summary(self.cfg.schema_sample_rows, clean)
+                while len(_SCHEMA_CACHE) >= _SCHEMA_CACHE_SIZE:
+                    _SCHEMA_CACHE.pop(next(iter(_SCHEMA_CACHE)), None)
+                _SCHEMA_CACHE[key] = summary
             except Exception as e:  # never fail a run over an optimisation
                 self.tracer.event("schema_preload", used=False, reason=f"{type(e).__name__}: {e}")
                 return None
         schema = _SCHEMA_CACHE[key]
+        self.tools.known_numbers |= {int(n) for n in re.findall(r"^- .*? \((\d+) rows\)", schema, re.M)}
         if len(schema) > self.cfg.max_schema_chars:
             self.tracer.event("schema_preload", used=False, chars=len(schema),
                               reason=f"larger than max_schema_chars ({self.cfg.max_schema_chars})")
@@ -209,6 +228,7 @@ class Agent:
 
         # Keep only queries that really ran; we can't send it back to fix them.
         ran = [q for q in answer["sql_used"] if normalize_sql(q) in self.tools.successful_sql]
+        self.tools.ground(answer["answer"])
         out = self._shape(answer)
         out["sql_used"] = ran
         note = f"The run stopped early ({LIMIT_TEXT[reason]} reached); this answer is based on a partial investigation."
@@ -248,6 +268,8 @@ class Agent:
                                   est_tokens_after=after)
                 self.progress("compact", f"{n} old results summarized (~{before} → ~{after} tokens)")
 
+        if self.cancelled():
+            raise Cancelled
         self.stats.turns += 1
         turn = self.stats.turns
         self.tracer.event("llm_request", turn=turn, n_messages=len(self.messages),
@@ -263,7 +285,7 @@ class Agent:
         u = resp.usage
         self._last_input, self._last_output = u.input_tokens, u.output_tokens
         self._msgs_at_last_call = len(self.messages)
-        cost = self.cfg.cost(u.input_tokens, u.cached_tokens, u.output_tokens)
+        cost = self.cfg.cost(u.input_tokens, u.cached_tokens, u.output_tokens, u.cache_write_tokens)
         s = self.stats
         s.input_tokens += u.input_tokens
         s.cached_tokens += u.cached_tokens
@@ -277,7 +299,7 @@ class Agent:
                           usage=asdict(u), cost_usd=round(cost, 6),
                           cumulative_cost_usd=round(s.cost_usd, 6), retries=resp.retries)
         self.progress("turn", f"turn {turn}: {u.input_tokens} in / {u.output_tokens} out tokens, "
-                              f"{resp.latency_ms / 1000:.1f}s, ${s.cost_usd:.4f} so far")
+                              f"{resp.latency_ms / 1000:.1f}s, {format_cost(s)} so far")
         self.messages.append(resp.as_message())
         self._sent = len(self.messages)
         return resp
@@ -333,17 +355,22 @@ class Agent:
         cfg, s = self.cfg, self.stats
         nxt_in = self._next_input()
         by_tokens = cfg.max_tokens - s.total_tokens - nxt_in
+        price = cfg.price
         dollars_left = cfg.max_cost_usd - s.cost_usd - cfg.cost(nxt_in, 0, 0)
-        by_cost = int(dollars_left / cfg.price_output * 1_000_000)
+        by_cost = int(dollars_left / price.output * 1_000_000) if price and price.output else by_tokens
         return max(0, min(by_tokens, by_cost, cfg.max_completion_tokens))
 
     def _stats(self) -> Stats:
         self.stats.elapsed_s = round(time.monotonic() - self.t0, 2)
         return self.stats
 
-    @staticmethod
-    def _shape(answer: dict) -> dict:
-        return {k: answer[k] for k in SCHEMAS["submit_answer"]["parameters"]["required"]} | {"status": "complete"}
+    def _shape(self, answer: dict) -> dict:
+        out = {k: answer[k] for k in SCHEMAS["submit_answer"]["parameters"]["required"]} | {"status": "complete"}
+        if self.tools.grounding is not None:
+            out["number_check"] = self.tools.grounding
+            if self.tools.grounding["unmatched"] and answer["answerable"]:
+                out["confidence"] = "low"
+        return out
 
     def _finish(self, output: dict, stop_reason: str, detail: str) -> RunResult:
         output["stop_reason"] = stop_reason
@@ -354,7 +381,12 @@ class Agent:
         self.tracer.close()
         return RunResult(output=output, stats=stats,
                          trace_path=str(self.tracer.path) if self.tracer.path else None,
-                         messages=self.messages)
+                         messages=self.messages,
+                         evidence=self.tools.successful_sql if self.tools else {})
+
+
+def format_cost(stats: Stats) -> str:
+    return f"${stats.cost_usd:.4f}" if stats.price_known else "cost unknown"
 
 
 def _describe_call(tc) -> str:

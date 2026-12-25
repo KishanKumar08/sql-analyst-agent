@@ -1,6 +1,7 @@
 """
 Command line entry point.
 
+  agent serve                               open the web app
   agent ask "question" --db file.sqlite     answer one question
   agent chat --db file.sqlite               ask follow-up questions in one session
   agent trace traces/run-XXXX.jsonl         show a trace in readable form
@@ -18,9 +19,9 @@ import threading
 
 from dotenv import load_dotenv
 
-from .config import Config
-from .llm import AzureLLM
-from .loop import Agent
+from .config import DEFAULT_MODELS, Config
+from .llm import make_llm
+from .loop import Agent, format_cost
 from .trace_view import show
 from .tracer import Tracer
 
@@ -53,13 +54,13 @@ def start_watchdog(seconds: float) -> threading.Timer:
 
 def ask(question: str, db: str, cfg: Config, quiet: bool) -> int:
     watchdog = start_watchdog(cfg.max_wall_s + 30)
-    agent = Agent(cfg, AzureLLM(cfg), Tracer(cfg.trace_dir), None if quiet else print_progress)
+    agent = Agent(cfg, make_llm(cfg), Tracer(cfg.trace_dir), None if quiet else print_progress)
     result = agent.run(question, db)
     watchdog.cancel()
 
     print(json.dumps(result.output, indent=2, ensure_ascii=False))
     s = result.stats
-    log(f"{s.turns} turns · {s.total_tokens} tokens · ${s.cost_usd:.4f} · {s.elapsed_s}s · "
+    log(f"{s.turns} turns · {s.total_tokens} tokens · {format_cost(s)} · {s.elapsed_s}s · "
         f"stop: {result.output['stop_reason']}")
     log(f"trace: {result.trace_path}")
     return 0 if result.output["status"] == "complete" else 1
@@ -67,8 +68,8 @@ def ask(question: str, db: str, cfg: Config, quiet: bool) -> int:
 
 def chat(db: str, cfg: Config, quiet: bool) -> int:
     """Follow-up questions reuse the previous conversation."""
-    llm = AzureLLM(cfg)
-    history = None
+    llm = make_llm(cfg)
+    history, evidence = None, None
     log("Ask a question (empty line or Ctrl-D to quit).")
     while True:
         try:
@@ -77,10 +78,11 @@ def chat(db: str, cfg: Config, quiet: bool) -> int:
             break
         if not question:
             break
-        result = Agent(cfg, llm, Tracer(cfg.trace_dir), None if quiet else print_progress).run(question, db, history)
+        agent = Agent(cfg, llm, Tracer(cfg.trace_dir), None if quiet else print_progress)
+        result = agent.run(question, db, history, evidence)
         print(json.dumps(result.output, indent=2, ensure_ascii=False))
         log(f"trace: {result.trace_path}")
-        history = result.messages
+        history, evidence = result.messages, result.evidence
     return 0
 
 
@@ -93,12 +95,19 @@ def main() -> int:
         p = commands.add_parser(name)
         if name == "ask":
             p.add_argument("question")
-        p.add_argument("--db", required=True, help="path to a SQLite file")
+        p.add_argument("--db", default=os.getenv("DATABASE_URL"), required=not os.getenv("DATABASE_URL"),
+                       help="path to a SQLite file or a postgres:// URL (default: $DATABASE_URL)")
+        p.add_argument("--provider", choices=list(DEFAULT_MODELS), help="default: whichever key is set")
+        p.add_argument("--model", help="model name (deployment name on Azure)")
         p.add_argument("--max-turns", type=int, help="max model calls")
         p.add_argument("--max-tokens", type=int, help="max input+output tokens for the run")
         p.add_argument("--max-cost", type=float, help="max cost in USD")
         p.add_argument("--max-wall", type=float, help="max seconds")
         p.add_argument("--quiet", action="store_true", help="no progress output")
+
+    p = commands.add_parser("serve", help="run the web app")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8000)
 
     p = commands.add_parser("trace")
     p.add_argument("file")
@@ -107,10 +116,13 @@ def main() -> int:
     args = parser.parse_args()
     if args.command == "trace":
         return show(args.file, full=args.full)
+    if args.command == "serve":
+        from .server.app import serve
+        return serve(args.host, args.port)
 
     # Flags left unset (None) keep the env/default value.
-    cfg = Config.from_env(max_turns=args.max_turns, max_tokens=args.max_tokens,
-                          max_cost_usd=args.max_cost, max_wall_s=args.max_wall)
+    cfg = Config.from_env(provider=args.provider, model=args.model, max_turns=args.max_turns,
+                          max_tokens=args.max_tokens, max_cost_usd=args.max_cost, max_wall_s=args.max_wall)
     if args.command == "ask":
         return ask(args.question, args.db, cfg, args.quiet)
     return chat(args.db, cfg, args.quiet)

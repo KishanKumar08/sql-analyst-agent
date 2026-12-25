@@ -46,7 +46,8 @@ def show(path: str, full: bool = False) -> int:
         elif t == "llm_request":
             console.print(f"\n{stamp} [bold blue]── turn {e['turn']}[/] "
                           f"[dim]({e['n_messages']} messages, ~{e['est_prompt_tokens']} tokens"
-                          + (f", forced: {e['tool_choice']['function']['name']}" if isinstance(e['tool_choice'], dict) else "")
+                          + (f", forced: {e['tool_choice']['function']['name']}"
+                             if isinstance(e['tool_choice'], dict) else "")
                           + ")[/]")
             for m in e.get("new_messages") or []:
                 if m["role"] == "user" and e["turn"] > 1:
@@ -98,7 +99,8 @@ def show(path: str, full: bool = False) -> int:
         elif t == "schema_preload":
             if e["used"]:
                 n = sum(1 for line in e["schema"].splitlines() if line.startswith("- "))
-                console.print(f"{stamp} [magenta]schema preloaded into the system prompt: {n} tables, {e['chars']} chars[/]")
+                console.print(f"{stamp} [magenta]schema preloaded into the system prompt: "
+                              f"{n} tables, {e['chars']} chars[/]")
                 if full:
                     console.print(e["schema"], style="dim")
             else:

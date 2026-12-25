@@ -2,10 +2,9 @@
 .venv/
 __pycache__/
 *.pyc
-data/*.sqlite
+data/
 .pytest_cache/
 traces/run-*.jsonl
 *.pdf
-
 docs/
 .ruff_cache/
